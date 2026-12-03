@@ -10,8 +10,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .analysis import analyze, candidate_cut_ins
+from .analysis import candidate_cut_ins
 from .ftrace import CORE_LABELS, CsvError, Segment, parse_csv, parse_gaps
+from .querycache import QueryCache, run_wait_query
 from .store import Store
 
 BASE = Path(__file__).resolve().parent
@@ -21,6 +22,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     store = Store(db_path or os.environ.get("DB_PATH", str(BASE.parent / "data" / "waits.db")))
     app = FastAPI(title="Thread Wait Inspector")
     app.state.store = store
+    # Process-local LRU (max 128 query decisions); see app/querycache.py.
+    app.state.query_cache = QueryCache()
     templates = Jinja2Templates(directory=str(BASE / "templates"))
     app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
@@ -129,7 +132,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def waits(capture_id: str, thread: str, ts: float, pid: int | None = None):
         _capture(capture_id)
         try:
-            result = analyze(thread, pid, ts, store.all_segments(capture_id))
+            result = run_wait_query(
+                app.state.store, app.state.query_cache, capture_id, thread, pid, ts
+            )
         except Exception as exc:  # analysis must never 500 on odd data
             return JSONResponse(status_code=422, content={"detail": f"analysis failed: {exc}"})
         return result.as_dict()

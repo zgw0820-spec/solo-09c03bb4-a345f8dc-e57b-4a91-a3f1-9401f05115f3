@@ -11,6 +11,13 @@ the rest of the older excerpt.
 Queries read the currently active set on their own connection under WAL, so
 old results remain servable while a replacement is being written. A failed
 write rolls back inside ``BEGIN IMMEDIATE`` and leaves the old set untouched.
+
+Wait queries go through :class:`Snapshot`: one read transaction hands out both
+the coverage metadata and (when needed) the scheduling events, so a single
+query always judges one committed data set even while uploads commit alongside
+it. The snapshot also reports an ``event_fingerprint``: the ordered ids of the
+active excerpts that actually carry events. It only changes when the committed
+event set can have changed, which is what the query cache keys on.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -47,6 +55,9 @@ CREATE INDEX IF NOT EXISTS segment_active ON segment(capture_id, core, active, c
 """
 
 SEG_COLS = "core, covered_start, covered_end, gaps_json, records_json"
+# Columns needed to rebuild coverage without touching the (potentially large)
+# records blob: coverage-only reads stay cheap on cache hits.
+META_COLS = "id, core, covered_start, covered_end, gaps_json"
 
 
 def _open(path: str) -> sqlite3.Connection:
@@ -56,11 +67,83 @@ def _open(path: str) -> sqlite3.Connection:
     return conn
 
 
+@dataclass
+class Snapshot:
+    """One committed view of a capture, read inside a single transaction.
+
+    ``coverage_segments`` carries only coverage metadata (no record blobs);
+    ``full_segments`` materialises the scheduling events and is the only read
+    that touches ``records_json``. Both are taken on the same connection and
+    transaction, so they describe the same committed data even if an upload
+    commits while the query is in flight.
+    """
+
+    capture_id: str
+    conn: sqlite3.Connection
+    metrics: dict[str, int]
+    _metrics_lock: threading.Lock
+
+    def _active_rows(self, cols: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            f"SELECT {cols} FROM segment WHERE capture_id=? AND active=1 "
+            "ORDER BY core, covered_start",
+            (self.capture_id,),
+        ).fetchall()
+
+    @staticmethod
+    def _meta_to_segment(row: sqlite3.Row) -> Segment:
+        return Segment(
+            core=row["core"],
+            covered_start=row["covered_start"],
+            covered_end=row["covered_end"],
+            gaps=[Interval(g[0], g[1]) for g in json.loads(row["gaps_json"])],
+            records=[],
+        )
+
+    def event_fingerprint(self) -> tuple[str, ...]:
+        """Ids of active excerpts that carry at least one event.
+
+        A header-only upload (empty CSV) never appears here, so adding one or
+        replacing a header-only excerpt with another leaves the fingerprint
+        unchanged and cached event decisions stay reusable. Any upload that
+        carries events changes the set and forces the decision to be re-proven.
+        """
+        rows = self.conn.execute(
+            "SELECT id FROM segment WHERE capture_id=? AND active=1 AND records_json <> '[]' "
+            "ORDER BY id",
+            (self.capture_id,),
+        ).fetchall()
+        return tuple(r["id"] for r in rows)
+
+    def coverage_segments(self) -> list[Segment]:
+        """Coverage metadata only; never reads the record blobs."""
+        return [self._meta_to_segment(r) for r in self._active_rows(META_COLS)]
+
+    def full_segments(self) -> list[Segment]:
+        """All active excerpts with their scheduling events materialised."""
+        rows = self._active_rows(SEG_COLS)
+        with self._metrics_lock:
+            self.metrics["event_reads"] += 1
+            self.metrics["event_rows_read"] += sum(
+                len(json.loads(r["records_json"])) for r in rows
+            )
+        return [Store._row_to_segment(r) for r in rows]
+
+    def close(self) -> None:
+        if self.conn.in_transaction:
+            self.conn.execute("ROLLBACK")  # read-only txn; releases the snapshot
+        self.conn.close()
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.Lock()
+        # Counters for how often wait queries actually re-read scheduling
+        # events from SQLite; coverage-only reads are not counted here.
+        self._metrics_lock = threading.Lock()
+        self.metrics = {"event_reads": 0, "event_rows_read": 0}
         conn = _open(self.path)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -91,6 +174,22 @@ class Store:
                 raise
             finally:
                 conn.close()
+
+    @contextmanager
+    def snapshot(self, capture_id: str) -> Iterator[Snapshot]:
+        """A single read transaction spanning one whole wait query.
+
+        The deferred BEGIN acquires a WAL snapshot at the first statement;
+        every read on this connection then sees that same committed set, even
+        if a replacement commits mid-query.
+        """
+        conn = _open(self.path)
+        conn.execute("BEGIN")
+        snap = Snapshot(capture_id, conn, self.metrics, self._metrics_lock)
+        try:
+            yield snap
+        finally:
+            snap.close()
 
     # ---- capture metadata -------------------------------------------------
 
@@ -212,3 +311,6 @@ class Store:
         with self._write() as conn:
             conn.execute("DELETE FROM segment")
             conn.execute("DELETE FROM capture")
+        with self._metrics_lock:
+            self.metrics["event_reads"] = 0
+            self.metrics["event_rows_read"] = 0
