@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>线程等待时段核查 · {{ capture }}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>线程等待时段核查</h1>
+  <div class="capture-line">
+    <label>采集 ID <input id="capture" value="{{ capture }}" size="14"></label>
+    <span class="hint">同一次双核 ftrace 采集共用一个 ID；核 0 / 核 1 的摘录分开上传。</span>
+    <button id="refresh-all" type="button">刷新</button>
+  </div>
+</header>
+
+<section class="panel">
+  <h2>上传 / 补传摘录</h2>
+  <form id="upload-form" class="grid">
+    <label>核
+      <select name="core">
+        {% for c in cores %}<option value="{{ c }}">cpu {{ c }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>覆盖起点 (统一单调时钟, 秒)
+      <input name="covered_start" type="number" step="0.000001" required placeholder="0.000000">
+    </label>
+    <label>覆盖终点 (秒)
+      <input name="covered_end" type="number" step="0.000001" required placeholder="8.000000">
+    </label>
+    <label class="wide">丢记录区间 (逗号分隔, 例：1.0-2.0, 5.0-6.5；没有可留空)
+      <input name="gaps" type="text" placeholder="1.0-2.0">
+    </label>
+    <label class="wide">CSV 文件
+      <input name="file" type="file" accept=".csv,text/csv">
+    </label>
+    <div class="actions wide">
+      <button type="submit">上传</button>
+      <span id="upload-msg" role="status"></span>
+    </div>
+  </form>
+  <p class="hint">补传同一核同一覆盖范围 = 整份替换该时段；补传不同范围 = 与旧档并档，重叠覆盖处按新证据判定。
+    CSV 必填列：<code>cpu,ts,task,pid,event,prev_state,next_task,next_pid</code>，事件支持
+    <code>sched_switch</code> 与 <code>sched_wakeup</code>/<code>sched_waking</code>。</p>
+</section>
+
+<section class="panel">
+  <h2>当前档覆盖</h2>
+  <div id="segments"></div>
+</section>
+
+<section class="panel">
+  <h2>查等待时段</h2>
+  <div class="query-row">
+    <label>线程
+      <select id="thread"><option value="">(加载中…)</option></select>
+    </label>
+    <label>切入时刻 (从下方候选选，或直接填秒)
+      <select id="cut-in"><option value="">(先选线程)</option></select>
+    </label>
+    <label>精确秒数
+      <input id="ts-manual" type="number" step="0.000001" placeholder="以候选为准">
+    </label>
+    <button id="query" type="button">查询</button>
+  </div>
+  <div id="result" class="result" aria-live="polite"></div>
+</section>
+
+<footer>
+  <span class="hint">状态含义：<b>已计时</b> 起点到切入之间两核证据完整；
+    <b>待核对</b> 起点到切入之间任一核缺档 / 丢记录，或缺少起点证据。</span>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+cpu,ts,task,pid,event,prev_state,next_task,next_pid
+0,0.000000,idle,0,sched_switch,R,worker,4242
+0,0.200000,worker,4242,sched_switch,S,idle,0
+0,1.800000,io,58,sched_switch,R,idle,0
+0,2.400000,idle,0,sched_switch,R,io,58
+0,2.900000,io,58,sched_switch,S,idle,0
+0,4.100000,idle,0,sched_switch,R,decoder,3072
+0,4.600000,decoder,3072,sched_switch,R,idle,0
+0,6.200000,idle,0,sched_switch,R,decoder,3072
+0,7.800000,decoder,3072,sched_switch,R,idle,0

@@ -1,0 +1,10 @@
+services:
+  waits:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/waits.db
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
